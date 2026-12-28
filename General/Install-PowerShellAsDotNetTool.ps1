@@ -213,7 +213,13 @@ try {
             [Environment]::SetEnvironmentVariable($override, $oldOverride)
         }
     } else {
-        $actual = Invoke-CheckedCommand -FilePath $shim -Arguments '--version'
+        # Keep an existing tool's runtime settings unless we know the required runtime.
+        try {
+            $actual = Invoke-CheckedCommand -FilePath $shim -Arguments '--version'
+        } catch {
+            $hint = "If PowerShell $version needs a private .NET runtime, retry in a separate shell."
+            throw "$_ $hint Put its dotnet directory first on PATH and set DOTNET_ROOT and $override to that directory."
+        }
     }
     if ("$actual" -ne "PowerShell $version") {
         throw "Expected PowerShell $version at '$shim', got '$actual'."

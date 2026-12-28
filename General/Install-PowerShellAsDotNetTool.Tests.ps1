@@ -94,6 +94,23 @@ esac
         Should -Not -Invoke Invoke-WebRequest
     }
 
+    It 'explains how to retry an existing tool with a private runtime and leaves it intact' {
+        $sdk = $script:native.Replace('7.7.1', '7.6.11').Replace('11.0.', '10.0.')
+        Write-NativeStub "$env:DOTNET_INSTALL_DIR/dotnet.exe" $sdk
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        Write-NativeStub $script:shim @'
+[ "$DOTNET_ROOT_X64" = "$DOTNET_INSTALL_DIR" ] && [ "${PATH%%:*}" = "$DOTNET_INSTALL_DIR" ] || exit 43
+echo "PowerShell 7.6.11"
+'@
+        { & $script:scriptPath } | Should -Throw '*43*7.6.11*PATH*DOTNET_ROOT_X64*'
+        $env:PATH | Should -Be "$root/bin"
+        $env:PATH = $env:DOTNET_INSTALL_DIR + ":" + $env:PATH
+        $env:DOTNET_ROOT = $env:DOTNET_ROOT_X64 = $env:DOTNET_INSTALL_DIR
+        & $script:scriptPath | Should -Match '7\.6\.11'
+        Get-Content $script:log | Should -Not -Match 'tool install'
+        Should -Not -Invoke Invoke-WebRequest
+    }
+
     It 'finds an SDK off PATH under <directory> without downloading' -ForEach @(
         @{ directory = 'custom' }
         @{ directory = 'local/Microsoft/dotnet' }
