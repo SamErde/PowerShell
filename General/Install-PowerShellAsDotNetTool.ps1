@@ -206,16 +206,14 @@ try {
     # A private runtime is not registered with Windows. Scope its overrides to this check.
     if ($sdk.Suitable -and $version -like '7.7.*') {
         $runtimeRoot = Split-Path -LiteralPath $sdk.Path
-        $oldRoot = $env:DOTNET_ROOT
         $oldPath = $env:PATH
         try {
             $env:PATH = $runtimeRoot + [IO.Path]::PathSeparator + $oldPath
-            $env:DOTNET_ROOT = $runtimeRoot
+            # An existing x64 launcher on Arm64 may rely on the generic DOTNET_ROOT.
             [Environment]::SetEnvironmentVariable($override, $runtimeRoot)
             $actual = Invoke-CheckedCommand -FilePath $shim -Arguments '--version'
         } finally {
             $env:PATH = $oldPath
-            $env:DOTNET_ROOT = $oldRoot
             # Pass a true null to .NET if the variable was absent, not an empty string.
             if ($null -eq $oldOverride) { $oldOverride = [NullString]::Value }
             [Environment]::SetEnvironmentVariable($override, $oldOverride)
@@ -248,7 +246,7 @@ if (-not $selected) {
     throw "Cannot resolve pwsh on PATH. Check PATHEXT and the launcher at '$shim'."
 }
 if ($runtimeRoot) {
-    $hint = "Verified with '$runtimeRoot' first on PATH and both DOTNET_ROOT and $override set to that directory."
+    $hint = "Verified with '$runtimeRoot' first on PATH and $override set to that directory."
     Write-Information "$hint Use those settings in a separate shell if the tool cannot find its runtime." -InformationAction Continue
 }
 "Verified PowerShell $version at '$shim'. PATH resolves pwsh to '$($selected.Source)'."

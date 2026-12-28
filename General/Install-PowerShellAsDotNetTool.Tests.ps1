@@ -114,6 +114,18 @@ echo "PowerShell 7.6.11"
         Should -Not -Invoke Invoke-WebRequest
     }
 
+    It 'preserves the generic runtime fallback for an existing launcher of another architecture' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        $env:DOTNET_ROOT = "$env:DOTNET_CLI_HOME/other-runtime"
+        Write-NativeStub $script:shim @'
+[ "$DOTNET_ROOT" = "$DOTNET_CLI_HOME/other-runtime" ] || exit 45
+echo "PowerShell 7.7.1"
+'@
+        & $script:scriptPath | Should -Match '7\.7\.1'
+        Get-Content $script:log | Should -Not -Match 'tool install'
+    }
+
     It 'verifies a command shim and reports the other pwsh first on PATH' {
         Write-NativeStub "$env:PATH/dotnet.exe" $script:native
         $result = & $script:scriptPath
@@ -255,7 +267,7 @@ throw 'Primary failure'
         $env:DOTNET_ROOT = 'old'
         $env:DOTNET_ROOT_X64 = 'override'
         Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" @'
-[ -x "$DOTNET_ROOT_X64/dotnet.exe" ] && [ "$DOTNET_ROOT" = "$DOTNET_ROOT_X64" ] || exit 33
+[ -x "$DOTNET_ROOT_X64/dotnet.exe" ] && [ "$DOTNET_ROOT" = "old" ] || exit 33
 echo "PowerShell 7.7.1"
 '@
         Mock Invoke-WebRequest {
