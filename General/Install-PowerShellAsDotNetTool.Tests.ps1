@@ -18,10 +18,18 @@ Describe 'Install-PowerShellAsDotNetTool' -Skip:(-not $IsLinux -or [Runtime.Inte
     BeforeEach {
         $root = "$TestDrive/$([guid]::NewGuid())"
         $saved = @{}
-        foreach ($name in 'OS', 'PATH', 'TMPDIR', 'TEMP', 'DOTNET_CLI_HOME', 'DOTNET_ROOT', 'DOTNET_ROOT_X64', 'DOTNET_ADD_GLOBAL_TOOLS_TO_PATH') {
+        $variables = 'OS', 'PATH', 'TMPDIR', 'TEMP', 'DOTNET_CLI_HOME', 'DOTNET_ROOT', 'DOTNET_ROOT_X64',
+            'DOTNET_ADD_GLOBAL_TOOLS_TO_PATH', 'DOTNET_INSTALL_DIR', 'LOCALAPPDATA', 'USERPROFILE', 'ProgramFiles', 'ProgramW6432'
+        foreach ($name in $variables) {
             $saved[$name] = [Environment]::GetEnvironmentVariable($name)
         }
         $env:OS = 'Windows_NT'
+        $env:USERPROFILE = "$root/profile"
+        $env:LOCALAPPDATA = "$root/local"
+        $env:DOTNET_INSTALL_DIR = "$root/custom"
+        $env:ProgramFiles = $env:ProgramW6432 = "$root/programs"
+        $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = 'original'
+        $script:initialLocation = $PWD.Path
         $env:DOTNET_ROOT = $env:DOTNET_ROOT_X64 = $null
         $env:DOTNET_CLI_HOME = "$root/user home"
         $env:TMPDIR = $env:TEMP = "$root/temp"
@@ -55,10 +63,13 @@ esac
 
     AfterEach {
         try {
+            $PWD.Path | Should -Be $script:initialLocation
+            $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH | Should -Be 'original'
             Get-Content -LiteralPath $DownloadPath | Should -Be 'keep'
             @(Get-ChildItem -LiteralPath $env:TEMP -Force).Count | Should -Be 1
         } finally {
-            foreach ($name in $saved.Keys) {
+            foreach ($name in $variables) {
+                if ($null -eq $saved[$name]) { $saved[$name] = [NullString]::Value }
                 [Environment]::SetEnvironmentVariable($name, $saved[$name])
             }
         }
@@ -77,9 +88,31 @@ esac
 '@
         Write-NativeStub "$env:PATH/pwsh.exe" 'exit 8'
         Write-NativeStub $script:shim 'echo "PowerShell 7.4.1"'
-        & $script:scriptPath | Should -Match '7\.4\.1'
+        $result = & $script:scriptPath
+        $result | Should -Match '7\.4\.1'
+        $result | Should -Match ([regex]::Escape("$root/bin/pwsh.exe"))
         Should -Not -Invoke Invoke-WebRequest
     }
+
+    It 'finds an SDK off PATH under <directory> without downloading' -ForEach @(
+        @{ directory = 'custom' }
+        @{ directory = 'local/Microsoft/dotnet' }
+        @{ directory = 'profile/.dotnet' }
+    ) {
+        Write-NativeStub "$root/$directory/dotnet.exe" $script:native
+        & $script:scriptPath | Should -Match '7\.7\.1'
+        Should -Not -Invoke Invoke-WebRequest
+    }
+
+    It 'can list an existing tool with a different architecture SDK' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('win-x64', 'win-x86')
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        Write-NativeStub $script:shim 'echo "PowerShell 7.7.1"'
+        & $script:scriptPath | Should -Match '7\.7\.1'
+        Get-Content $script:log | Should -Not -Match 'tool install'
+        Should -Not -Invoke Invoke-WebRequest
+    }
+
     It 'uses a compatible second host after a runtime-only host and verifies the tool' {
         Write-NativeStub "$env:PATH/dotnet.exe" 'case "$*" in --list-sdks|--list-runtimes) exit 0;; *) exit 19;; esac'
         Write-NativeStub "$root/second/dotnet.exe" $script:native
@@ -124,9 +157,32 @@ Set-Content -LiteralPath $ZipPath -Value 'partial'
 throw 'Extraction failed'
 '@
         }
-        { & $script:scriptPath } | Should -Throw '*Extraction failed*'
+        1..2 | ForEach-Object {
+            { & $script:scriptPath } | Should -Throw '*Extraction failed*'
+        }
+        Should -Invoke Invoke-WebRequest -Times 2 -Exactly
         Test-Path $sentinel | Should -BeTrue
         Test-Path $script:shim | Should -BeFalse
+    }
+
+    It 'preserves a partial SDK and the original error when cleanup encounters another file' {
+        Mock Invoke-WebRequest {
+            Set-Content -LiteralPath $OutFile -Value @'
+param($InstallDir, $Channel, $Architecture, [switch]$NoPath, $ZipPath)
+Set-Content -LiteralPath "$InstallDir/partial" -Value 'preserve'
+Set-Content -LiteralPath "$PSScriptRoot/other" -Value 'preserve'
+throw 'Primary failure'
+'@
+        }
+        { & $script:scriptPath -WarningAction Stop } | Should -Throw '*Primary failure*'
+        $other = Get-ChildItem -LiteralPath $env:TEMP -Recurse -Filter 'other'
+        Get-Content -LiteralPath $other.FullName | Should -Be 'preserve'
+        (Get-ChildItem -LiteralPath $other.DirectoryName).Name | Should -Be 'other'
+        Remove-Item -LiteralPath $other.FullName
+        [IO.Directory]::Delete($other.DirectoryName)
+        { & $script:scriptPath } | Should -Throw '*existing directory*'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly
+        (Get-ChildItem -LiteralPath $env:DOTNET_CLI_HOME -Filter 'partial' -Recurse -Force).Count | Should -Be 1
     }
 
     It 'sets up a private SDK once with <hostType> and restores runtime settings' -ForEach @(
@@ -140,7 +196,10 @@ throw 'Extraction failed'
             'runtime only' { Write-NativeStub "$env:PATH/dotnet.exe" 'case "$*" in --list-*) exit 0;; *) exit 19;; esac' }
             'older SDK' { Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('11.0.101', '8.0.100') }
             'preview runtime' { Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('11.0.1 [', '11.0.1-preview [') }
-            'wrong architecture' { Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('win-x64', 'win-x86') }
+            'wrong architecture' {
+                $wrong = $script:native.Replace('win-x64', 'win-x86"; echo "DOTNET_ROOT_X64: C:\win-x64\dotnet')
+                Write-NativeStub "$env:PATH/dotnet.exe" $wrong
+            }
         }
         Write-NativeStub "$env:DOTNET_CLI_HOME/host" $script:native
         $env:DOTNET_ROOT = 'old'
@@ -184,8 +243,27 @@ Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dot
         Write-NativeStub "$env:PATH/dotnet.exe" $script:native
         { & $script:scriptPath } | Should -Throw $expected
         $env:PATH | Should -Be "$root/bin"
-        $env:DOTNET_ROOT | Should -BeNullOrEmpty
-        $env:DOTNET_ROOT_X64 | Should -BeNullOrEmpty
+        Test-Path Env:DOTNET_ROOT | Should -BeFalse
+        Test-Path Env:DOTNET_ROOT_X64 | Should -BeFalse
+    }
+
+    It 'stops on an unsuccessful installer exit even if a host was written' {
+        Write-NativeStub "$env:DOTNET_CLI_HOME/host" $script:native
+        Mock Invoke-WebRequest {
+            Set-Content -LiteralPath $OutFile -Value @'
+param($InstallDir, $Channel, $Architecture, [switch]$NoPath, $ZipPath)
+Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dotnet.exe"
+exit 42
+'@
+        }
+        { & $script:scriptPath } | Should -Throw '*SDK installation failed*'
+        Test-Path $script:log | Should -BeFalse
+    }
+
+    It 'rejects a malformed list instead of assuming the tool is absent' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('-------------------------------', 'unrecognized')
+        { & $script:scriptPath } | Should -Throw '*global tool list*'
+        Get-Content $script:log | Should -Not -Match 'tool install'
     }
 
     It 'rechecks the new SDK before calling tool install' {

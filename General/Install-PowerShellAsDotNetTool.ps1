@@ -5,7 +5,7 @@
     Keep an existing global tool. For a new installation, use a compatible SDK or download
     one to a separate user directory. The SDK channel does not choose the PowerShell package.
     Only the current session's PATH is extended. Other copies of pwsh may take precedence.
-    The installer defaults to LTS. This script requests the 11.0 SDK for the Windows
+    Microsoft's dotnet-install.ps1 defaults to LTS. This script requests the 11.0 SDK for the Windows
     PowerShell 7.7 tool. The unversioned tool install follows the configured NuGet feeds.
 .EXAMPLE
     .\Install-PowerShellAsDotNetTool.ps1 -Verbose
@@ -60,14 +60,12 @@ function Get-Sdk {
 
     $version = Invoke-CheckedCommand -FilePath $Dotnet -Arguments '--version' | Select-Object -Last 1
     $info = Invoke-CheckedCommand -FilePath $Dotnet -Arguments '--info'
-    if (-not ($info -match "\bwin\d*-$architecture\b")) {
-        Write-Verbose "Skipping $Dotnet because it does not report a Windows $architecture SDK."
-        return
-    }
+    # A different architecture can still list this user's global tools.
+    $matchingHost = $info -match ":\s+win\d*-$architecture\s*$"
     # PowerShell 7.7.1's Windows tool package targets Microsoft.NETCore.App 11.0.
     [pscustomobject]@{
         Path = $Dotnet
-        Suitable = ($version -match '^(\d+)\.\d+\.\d+$' -and [int]$Matches[1] -ge 11 -and
+        Suitable = ($matchingHost -and $version -match '^(\d+)\.\d+\.\d+$' -and [int]$Matches[1] -ge 11 -and
             ($runtimes -match '^Microsoft\.NETCore\.App\s+11\.0\.\d+\s'))
     }
 }
@@ -108,15 +106,25 @@ function Install-UserSdk {
     try {
         Invoke-WebRequest -Uri 'https://dot.net/v1/dotnet-install.ps1' -UseBasicParsing -OutFile $installer
         $null = New-Item -ItemType Directory -Path $sdkRoot
-        & $installer -InstallDir $sdkRoot -Architecture $architecture -Channel '11.0' -NoPath -ZipPath $archive
-        if (-not $?) { throw "SDK installation failed in '$sdkRoot'." }
+        try {
+            & $installer -InstallDir $sdkRoot -Architecture $architecture -Channel '11.0' -NoPath -ZipPath $archive
+            if (-not $? -or -not (Test-Path -LiteralPath (Join-Path $sdkRoot 'dotnet.exe') -PathType Leaf)) {
+                throw "SDK installation failed in '$sdkRoot'."
+            }
+        } catch {
+            # Allow a retry after a failed download, but preserve any extracted files.
+            try { [IO.Directory]::Delete($sdkRoot) } catch {
+                Write-Warning -WarningAction Continue "Inspect the incomplete SDK at '$sdkRoot' before retrying."
+            }
+            throw
+        }
     } finally {
         # File.Delete tolerates missing files, including an archive removed by the installer.
         # Never remove unrelated files or replace the original error with a cleanup error.
         foreach ($file in $installer, $archive) {
-            try { [IO.File]::Delete($file) } catch { Write-Warning "Could not remove '$file': $_" }
+            try { [IO.File]::Delete($file) } catch { Write-Warning -WarningAction Continue "Could not remove '$file': $_" }
         }
-        try { [IO.Directory]::Delete($temp) } catch { Write-Warning "Could not remove '$temp': $_" }
+        try { [IO.Directory]::Delete($temp) } catch { Write-Warning -WarningAction Continue "Could not remove '$temp': $_" }
     }
 }
 
@@ -133,9 +141,20 @@ $override = 'DOTNET_ROOT_' + $architecture.ToUpperInvariant()
 $oldOverride = [Environment]::GetEnvironmentVariable($override)
 $hosts = @(Get-Command -Name dotnet.exe -CommandType Application -All -ErrorAction SilentlyContinue |
     Select-Object -ExpandProperty Source)
-foreach ($directory in $oldOverride, $env:DOTNET_ROOT, (Join-Path $cliHome '.dotnet'), $sdkRoot) {
+# Check unregistered per-user installations even when they are not on PATH.
+$directories = @(
+    $oldOverride
+    $env:DOTNET_ROOT
+    $env:DOTNET_INSTALL_DIR
+    if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft/dotnet' }
+    if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.dotnet' }
+    if ($env:ProgramW6432) { Join-Path $env:ProgramW6432 'dotnet' }
+    if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'dotnet' }
+    $sdkRoot
+)
+foreach ($directory in $directories) {
     if ($directory -and [IO.Path]::IsPathRooted($directory)) {
-        $hosts += Join-Path $directory 'dotnet.exe'
+        $hosts += [IO.Path]::Combine($directory, 'dotnet.exe')
     }
 }
 
@@ -189,6 +208,8 @@ try {
         } finally {
             $env:PATH = $oldPath
             $env:DOTNET_ROOT = $oldRoot
+            # Pass a true null to .NET if the variable was absent, not an empty string.
+            if ($null -eq $oldOverride) { $oldOverride = [NullString]::Value }
             [Environment]::SetEnvironmentVariable($override, $oldOverride)
         }
     } else {
