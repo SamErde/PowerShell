@@ -89,8 +89,7 @@ esac
         Write-NativeStub "$env:PATH/pwsh.exe" 'exit 8'
         Write-NativeStub $script:shim 'echo "PowerShell 7.4.1"'
         $result = & $script:scriptPath
-        $result | Should -Match '7\.4\.1'
-        $result | Should -Match ([regex]::Escape("$root/bin/pwsh.exe"))
+        $result | Should -Be "Verified PowerShell 7.4.1 at '$script:shim'. PATH resolves pwsh.exe to '$root/bin/pwsh.exe'."
         Should -Not -Invoke Invoke-WebRequest
     }
 

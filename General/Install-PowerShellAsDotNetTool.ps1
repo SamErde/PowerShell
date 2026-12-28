@@ -236,5 +236,6 @@ if ($runtimeRoot) {
     $hint = "Verified with '$runtimeRoot' first on PATH and both DOTNET_ROOT and $override set to that directory."
     Write-Information "$hint Use those settings in a separate shell if the tool cannot find its runtime." -InformationAction Continue
 }
-$selected = Get-Command -Name pwsh.exe -CommandType Application -ErrorAction SilentlyContinue
+$selected = Get-Command -Name pwsh.exe -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1
 "Verified PowerShell $version at '$shim'. PATH resolves pwsh.exe to '$($selected.Source)'."
