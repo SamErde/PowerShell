@@ -135,7 +135,8 @@ if ($architecture -notin 'x64', 'arm64') {
 }
 $cliHome = if ($env:DOTNET_CLI_HOME) { $env:DOTNET_CLI_HOME } else { $HOME }
 $tools = Join-Path $cliHome '.dotnet/tools'
-$shim = Join-Path $tools 'pwsh.exe'
+# The SDK creates .exe shims for the dotnet runner and .cmd for the executable runner.
+$launchers = (Join-Path $tools 'pwsh.exe'), (Join-Path $tools 'pwsh.cmd')
 $sdkRoot = Join-Path $cliHome ".dotnet/powershell-sdk-11-$architecture"
 $override = 'DOTNET_ROOT_' + $architecture.ToUpperInvariant()
 $oldOverride = [Environment]::GetEnvironmentVariable($override)
@@ -183,17 +184,24 @@ try {
         $version = Get-ToolVersion -Dotnet $sdk.Path
     }
     if (-not $version) {
-        if (Test-Path -LiteralPath $shim) {
-            throw "The global tool list does not account for '$shim'. Check it before installing."
+        foreach ($path in $launchers) {
+            if (Test-Path -LiteralPath $path) {
+                throw "The global tool list does not account for '$path'. Check it before installing."
+            }
         }
         $null = Invoke-CheckedCommand -FilePath $sdk.Path -Arguments @('tool', 'install', '--global', 'PowerShell')
         $version = Get-ToolVersion -Dotnet $sdk.Path
         if (-not $version) { throw 'PowerShell was not listed after installation.' }
     }
 
-    if (-not (Test-Path -LiteralPath $shim -PathType Leaf)) {
-        throw "PowerShell $version is listed but '$shim' is missing."
+    $found = @($launchers | Where-Object { Test-Path -LiteralPath $_ })
+    if ($found.Count -gt 1) {
+        throw "Found both pwsh.exe and pwsh.cmd in '$tools'. Check the conflicting launchers."
     }
+    if (!$found.Count -or !(Test-Path -LiteralPath $found[0] -PathType Leaf)) {
+        throw "PowerShell $version is listed but its launcher is missing from '$tools'."
+    }
+    $shim = $found[0]
     $runtimeRoot = $null
     # A private runtime is not registered with Windows. Scope its overrides to this check.
     if ($sdk.Suitable -and $version -like '7.7.*') {
@@ -229,13 +237,18 @@ try {
     Pop-Location
 }
 
+$originalPath = $env:PATH
 if (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $tools) {
     $env:PATH += [IO.Path]::PathSeparator + $tools
+}
+$selected = Get-Command -Name pwsh -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if (-not $selected) {
+    $env:PATH = $originalPath
+    throw "Cannot resolve pwsh on PATH. Check PATHEXT and the launcher at '$shim'."
 }
 if ($runtimeRoot) {
     $hint = "Verified with '$runtimeRoot' first on PATH and both DOTNET_ROOT and $override set to that directory."
     Write-Information "$hint Use those settings in a separate shell if the tool cannot find its runtime." -InformationAction Continue
 }
-$selected = Get-Command -Name pwsh.exe -CommandType Application -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-"Verified PowerShell $version at '$shim'. PATH resolves pwsh.exe to '$($selected.Source)'."
+"Verified PowerShell $version at '$shim'. PATH resolves pwsh to '$($selected.Source)'."

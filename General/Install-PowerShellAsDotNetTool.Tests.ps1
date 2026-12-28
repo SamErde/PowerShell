@@ -37,7 +37,9 @@ Describe 'Install-PowerShellAsDotNetTool' -Skip:(-not $IsLinux -or [Runtime.Inte
         $DownloadPath = "$env:TEMP/dotnet-install.ps1"
         Set-Content -LiteralPath $DownloadPath -Value 'keep'
         $env:PATH = "$root/bin"
-        $script:shim = "$env:DOTNET_CLI_HOME/.dotnet/tools/pwsh.exe"
+        # Linux resolves bare names without Windows PATHEXT.
+        Write-NativeStub "$env:PATH/pwsh" 'exit 8'
+        $script:shim = "$env:DOTNET_CLI_HOME/.dotnet/tools/pwsh.cmd"
         $script:log = "$env:DOTNET_CLI_HOME/log"
         $script:native = @'
 echo "$0 $*" >> "$DOTNET_CLI_HOME/log"
@@ -53,7 +55,7 @@ case "$*" in
     "tool install --global PowerShell")
         echo yes > "$DOTNET_CLI_HOME/installed"
         /bin/mkdir -p "$DOTNET_CLI_HOME/.dotnet/tools"
-        /bin/cp "$DOTNET_CLI_HOME/launcher" "$DOTNET_CLI_HOME/.dotnet/tools/pwsh.exe";;
+        /bin/cp "$DOTNET_CLI_HOME/launcher" "$DOTNET_CLI_HOME/.dotnet/tools/pwsh.cmd";;
     *) exit 17;;
 esac
 '@
@@ -86,14 +88,16 @@ case "$*" in
     *) exit 17;;
 esac
 '@
-        Write-NativeStub "$env:PATH/pwsh.exe" 'exit 8'
+        $script:shim = [IO.Path]::ChangeExtension($script:shim, 'exe')
+        Write-NativeStub "$(Split-Path $script:shim)/pwsh" 'exit 9'
         Write-NativeStub $script:shim 'echo "PowerShell 7.4.1"'
         $result = & $script:scriptPath
-        $result | Should -Be "Verified PowerShell 7.4.1 at '$script:shim'. PATH resolves pwsh.exe to '$root/bin/pwsh.exe'."
+        $result | Should -Be "Verified PowerShell 7.4.1 at '$script:shim'. PATH resolves pwsh to '$root/bin/pwsh'."
         Should -Not -Invoke Invoke-WebRequest
     }
 
     It 'explains how to retry an existing tool with a private runtime and leaves it intact' {
+        $script:shim = [IO.Path]::ChangeExtension($script:shim, 'exe')
         $sdk = $script:native.Replace('7.7.1', '7.6.11').Replace('11.0.', '10.0.')
         Write-NativeStub "$env:DOTNET_INSTALL_DIR/dotnet.exe" $sdk
         Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
@@ -108,6 +112,36 @@ echo "PowerShell 7.6.11"
         & $script:scriptPath | Should -Match '7\.6\.11'
         Get-Content $script:log | Should -Not -Match 'tool install'
         Should -Not -Invoke Invoke-WebRequest
+    }
+
+    It 'verifies a command shim and reports the other pwsh first on PATH' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        $result = & $script:scriptPath
+        $result | Should -Be "Verified PowerShell 7.7.1 at '$script:shim'. PATH resolves pwsh to '$root/bin/pwsh'."
+    }
+
+    It 'restores PATH if bare pwsh cannot be resolved after launcher verification' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        Remove-Item -LiteralPath "$env:PATH/pwsh"
+        { & $script:scriptPath } | Should -Throw '*Cannot resolve pwsh*'
+        $env:PATH | Should -Be "$root/bin"
+    }
+
+    It 'leaves an unlisted cmd shim untouched' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        Write-NativeStub $script:shim 'exit 7'
+        { & $script:scriptPath } | Should -Throw '*does not account*pwsh.cmd*'
+        Get-Content $script:log | Should -Not -Match 'tool install'
+        Get-Content $script:shim | Should -Contain 'exit 7'
+    }
+
+    It 'refuses ambiguous launchers for the same tool' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        Write-NativeStub $script:shim 'exit 7'
+        Write-NativeStub ([IO.Path]::ChangeExtension($script:shim, 'exe')) 'exit 8'
+        { & $script:scriptPath } | Should -Throw '*both*pwsh.exe*pwsh.cmd*'
+        Get-Content $script:log | Should -Not -Match 'tool install'
     }
 
     It 'finds an SDK off PATH under <directory> without downloading' -ForEach @(
@@ -246,7 +280,7 @@ Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dot
         @{ problem = 'the tool is absent'; expected = '*not listed*' }
         @{ problem = 'the list fails'; expected = '*tool list*27*' }
         @{ problem = 'the shim is missing'; expected = '*missing*' }
-        @{ problem = 'the shim fails'; expected = '*pwsh.exe*37*' }
+        @{ problem = 'the shim fails'; expected = '*pwsh.cmd*37*' }
         @{ problem = 'the version differs'; expected = '*Expected PowerShell 7.7.1*7.5.0*' }
     ) {
         switch ($problem) {
