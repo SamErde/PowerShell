@@ -11,7 +11,9 @@
     An absent tool is installed. For a new installation the script can download
     a compatible SDK into a separate user directory. Upgrades require a compatible
     SDK and runtime already available. SDK 8 or later is required for exact pins.
-    Only this session's PATH is extended. Other copies of pwsh may take precedence.
+    Installs and upgrades extend only this session's PATH. Other copies of
+    pwsh may take precedence. The script checks the global launcher directly
+    and verifies its version and PowerShell home under the package store.
     After a failure inspect dotnet tool list --global and the reported launcher
     before retrying. A failed native update may have changed the installation.
 .PARAMETER Stable
@@ -19,8 +21,10 @@
 .PARAMETER LTS
     Select the latest stable patch of the newest supported long-term support line.
 .PARAMETER Version
-    Request one stable PowerShell package version in major.minor.patch form.
-    Ranges, wildcards, leading zeros and prerelease suffixes are rejected.
+    Request an exact major.minor.patch version of the PowerShell package.
+    An optional -preview.N or -rc.N suffix is allowed for a published pin.
+    An explicit pin can select an unlisted package. Only the PowerShell
+    package is queried, including for prereleases.
 .PARAMETER Update
     Upgrade an older global tool to the selected version. A matching or newer tool
     is verified and kept. This switch never permits a downgrade.
@@ -57,8 +61,9 @@ param (
 
 $Selection = $PSCmdlet.ParameterSetName
 $VersionPattern = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
-if ($Selection -eq 'Exact' -and ($Version -cnotmatch "^$VersionPattern\z" -or !($Version -as [version]))) {
-    throw 'Specify an exact PowerShell version in major.minor.patch form.'
+$PinPattern = "$VersionPattern(?:-(?:preview|rc)\.(?:0|[1-9][0-9]{0,8}))?"
+if ($Selection -eq 'Exact' -and ($Version -cnotmatch "^$PinPattern\z" -or !($Version.Split('-')[0] -as [version]))) {
+    throw 'Specify major.minor.patch, optionally followed by -preview.N or -rc.N.'
 }
 if (($Selection -eq 'LTS' -and !$LTS) -or ($PSBoundParameters.ContainsKey('Stable') -and !$Stable)) {
     throw 'Omit a disabled release selector.'
@@ -76,22 +81,25 @@ function Get-PackageFramework {
     [OutputType([int])]
     param (
         [Parameter(Mandatory)][string]$Package,
-        [Parameter(Mandatory)][version]$Release
+        [Parameter(Mandatory)][string]$Release
     )
 
     $Name = $Package.ToLowerInvariant()
-    $Registration = Invoke-RestMethod -UseBasicParsing -Uri "https://api.nuget.org/v3/registration5-semver1/$Name/$Release.json"
+    $Registration = Invoke-RestMethod -UseBasicParsing -Uri "https://api.nuget.org/v3/registration5-gz-semver2/$Name/$Release.json"
     $Entry = $Registration.catalogEntry
     $Expected = [regex]::Escape("$Name.$Release.json")
-    if ($Registration.listed -isnot [bool] -or !$Registration.listed -or $Entry -isnot [string] -or
+    if ($Registration.listed -isnot [bool] -or (!$Registration.listed -and $Selection -ne 'Exact') -or
+        $Entry -isnot [string] -or
         $Entry -notmatch "^https://api\.nuget\.org/v3/catalog0/data/[0-9.]+/$Expected\z") {
         throw "Missing or invalid NuGet registration for $Package $Release."
     }
 
     $Catalog = Invoke-RestMethod -UseBasicParsing -Uri $Entry
+    $Type = if ($Package -eq 'PowerShell') { 'DotnetTool' } else { 'DotnetToolRidPackage' }
     if ($Catalog.id -isnot [string] -or $Catalog.id -ne $Package -or
         $Catalog.version -isnot [string] -or $Catalog.version -ne "$Release" -or
-        $Catalog.listed -isnot [bool] -or !$Catalog.listed -or $Catalog.packageEntries -isnot [array]) {
+        $Catalog.packageTypes.name -notcontains $Type -or
+        $Catalog.listed -isnot [bool] -or $Catalog.listed -ne $Registration.listed -or $Catalog.packageEntries -isnot [array]) {
         throw "Unexpected NuGet catalog entry for $Package $Release."
     }
     $Settings = @(@($Catalog.packageEntries.fullName) -match '^tools/.+/DotnetToolSettings\.xml$')
@@ -154,7 +162,7 @@ function Resolve-ToolVersion {
         Reconcile release tags with stable packages on NuGet before probing the machine.
     #>
     [CmdletBinding()]
-    [OutputType([version])]
+    [OutputType([string])]
     param ([Parameter(Mandatory)][string]$Selection)
 
     $Index = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.nuget.org/v3-flatcontainer/powershell/index.json'
@@ -166,8 +174,8 @@ function Resolve-ToolVersion {
         }
     }
     if ($Selection -eq 'Exact') {
-        if ($Packages -notcontains [version]$Version) { throw "PowerShell $Version is unavailable on NuGet." }
-        return [version]$Version
+        if ($Index.versions -cnotcontains $Version) { throw "PowerShell $Version is unavailable on NuGet." }
+        return $Version
     }
 
     $Metadata = Invoke-RestMethod -UseBasicParsing -Uri 'https://raw.githubusercontent.com/PowerShell/PowerShell/master/tools/metadata.json'
@@ -183,7 +191,33 @@ function Resolve-ToolVersion {
     if ($Release -ne $Latest) {
         throw "$Selection PowerShell $Release is unavailable or disagrees with the latest NuGet package '$Latest'."
     }
-    $Release
+    "$Release"
+}
+
+function Compare-ToolVersion {
+    <# .SYNOPSIS
+        Compare numeric cores, then preview, release candidate and final precedence.
+        Windows PowerShell 5.1 does not have the SemanticVersion type.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param (
+        [Parameter(Mandatory)][string]$Current,
+        [Parameter(Mandatory)][string]$Requested
+    )
+
+    $Left, $Right = $Current.Split('-'), $Requested.Split('-')
+    $Order = ([version]$Left[0]).CompareTo([version]$Right[0])
+    if ($Order -ne 0) { return $Order }
+    if ($Left.Count -ne $Right.Count) { return $Right.Count - $Left.Count }
+    if ($Left.Count -eq 1) { return 0 }
+    $LeftLabel, $LeftNumber = $Left[1].Split('.')
+    $RightLabel, $RightNumber = $Right[1].Split('.')
+    if ($LeftLabel -ne $RightLabel) {
+        if ($LeftLabel -eq 'rc') { return 1 }
+        return -1
+    }
+    ([int]$LeftNumber).CompareTo([int]$RightNumber)
 }
 
 function Invoke-CheckedCommand {
@@ -236,13 +270,13 @@ function Get-ToolVersion {
         Read the global PowerShell package independently of PATH.
     #>
     [CmdletBinding()]
-    [OutputType([version])]
+    [OutputType([string])]
     param ([Parameter(Mandatory)][string]$Dotnet)
 
     $list = Invoke-CheckedCommand -FilePath $Dotnet -Arguments @('tool', 'list', '--global')
     $Rows = @(@($list) -match '^\s*powershell(?:\s|$)')
-    if ($Rows.Count -eq 1 -and $Rows[0] -match "^\s*powershell\s+($VersionPattern)\s+pwsh\s*$") {
-        return [version]$Matches[1]
+    if ($Rows.Count -eq 1 -and $Rows[0] -match "^\s*powershell\s+($PinPattern)\s+pwsh\s*$") {
+        return $Matches[1]
     }
     if ($Rows.Count -or !($list -match '^\s*-{3,}\s*$')) {
         throw "Could not interpret the global tool list from $Dotnet."
@@ -294,7 +328,7 @@ function Get-VerifiedLauncher {
         Verify the listed package through its own global launcher, independent of PATH.
     #>
     [CmdletBinding()]
-    param ([Parameter(Mandatory)][version]$Installed)
+    param ([Parameter(Mandatory)][string]$Installed)
 
     $found = @($launchers | Where-Object { Test-Path -LiteralPath $_ })
     if ($found.Count -gt 1) {
@@ -307,14 +341,24 @@ function Get-VerifiedLauncher {
     if ((Get-Item -LiteralPath $shim -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Unexpected launcher link at '$shim'."
     }
+    $Store = Join-Path $tools ".store/powershell/$Installed"
+    $Probe = '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.ToString(); $PSHOME'
     $runtimeRoot = $null
     # A private runtime is not registered with Windows. Scope its overrides to this check.
     if ($sdk.Suitable -and $Installed -eq $Target) {
         $runtimeRoot = Split-Path -LiteralPath $sdk.Path
-    } elseif ($PrivateRoots.Count) {
-        $Required = Get-PackageFramework -Package PowerShell -Release $Installed
-        $PrivateRoot = Join-Path $cliHome ".dotnet/powershell-sdk-$Required-$architecture"
-        if ($PrivateRoots -contains $PrivateRoot) { $runtimeRoot = $PrivateRoot }
+    } elseif ($PrivateRoots.Count -and (Test-Path -LiteralPath $Store -PathType Container)) {
+        # Read the retained tool's own framework even if it is no longer listed online.
+        foreach ($Package in Get-ChildItem -LiteralPath $Store -Directory -Filter 'powershell*') {
+            $Folder = Join-Path $Package.FullName "$Installed/tools"
+            if (!(Test-Path -LiteralPath $Folder -PathType Container)) { continue }
+            foreach ($Tfm in Get-ChildItem -LiteralPath $Folder -Directory) {
+                if ($Tfm.Name -match '^net([0-9]+)\.0$') {
+                    $PrivateRoot = Join-Path $cliHome ".dotnet/powershell-sdk-$($Matches[1])-$architecture"
+                    if ($PrivateRoots -contains $PrivateRoot) { $runtimeRoot = $PrivateRoot }
+                }
+            }
+        }
     }
     if ($runtimeRoot) {
         $oldPath = $env:PATH
@@ -322,7 +366,7 @@ function Get-VerifiedLauncher {
             $env:PATH = $runtimeRoot + [IO.Path]::PathSeparator + $oldPath
             # An existing x64 launcher on Arm64 may rely on the generic DOTNET_ROOT.
             [Environment]::SetEnvironmentVariable($override, $runtimeRoot)
-            $actual = Invoke-CheckedCommand -FilePath $shim -Arguments '--version'
+            $actual = @(Invoke-CheckedCommand -FilePath $shim -Arguments $Probe)
         } finally {
             $env:PATH = $oldPath
             # Pass a true null to .NET if the variable was absent, not an empty string.
@@ -332,14 +376,19 @@ function Get-VerifiedLauncher {
     } else {
         # Keep an existing tool's runtime settings unless we know the required runtime.
         try {
-            $actual = Invoke-CheckedCommand -FilePath $shim -Arguments '--version'
+            $actual = @(Invoke-CheckedCommand -FilePath $shim -Arguments $Probe)
         } catch {
             $hint = "If PowerShell $Installed needs a private .NET runtime, retry in a separate shell."
             throw "$_ $hint Put its dotnet directory first on PATH and set DOTNET_ROOT and $override to that directory."
         }
     }
-    if ("$actual" -ne "PowerShell $Installed") {
+    if ($actual.Count -ne 2 -or $actual[0] -ne $Installed) {
         throw "Expected PowerShell $Installed at '$shim', got '$actual'."
+    }
+    $Prefix = [IO.Path]::GetFullPath($Store) + [IO.Path]::DirectorySeparatorChar
+    if (![IO.Path]::IsPathRooted($actual[1]) -or
+        ![IO.Path]::GetFullPath($actual[1]).StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unexpected PowerShell home '$($actual[1])' for '$shim'. Expected a directory under '$Store'."
     }
     [pscustomobject]@{ Path = $shim; RuntimeRoot = $runtimeRoot }
 }
@@ -408,14 +457,19 @@ try {
         }
     }
     $Installed = if ($sdk) { Get-ToolVersion -Dotnet $sdk.Path }
-    if (!$Installed -and !$sdk.Suitable) {
+    if (!$Installed -and (!$sdk -or !$sdk.Suitable)) {
+        foreach ($path in $launchers) {
+            if (Test-Path -LiteralPath $path) {
+                throw "Found launcher '$path'. Check it and provide a compatible SDK before retrying."
+            }
+        }
         if ($Framework -lt 8) {
             throw "PowerShell $Target requires an existing SDK 8 or later with the .NET $Channel runtime."
         }
         if (!$PSCmdlet.ShouldProcess($sdkRoot, "Install .NET SDK $Channel for PowerShell $Target")) { return }
         Install-UserSdk
         $sdk = Get-Sdk -Dotnet (Join-Path $sdkRoot 'dotnet.exe')
-        if (!$sdk.Suitable) {
+        if (!$sdk -or !$sdk.Suitable) {
             throw "Expected a compatible $architecture SDK and .NET $Channel runtime in '$sdkRoot'."
         }
         $Installed = Get-ToolVersion -Dotnet $sdk.Path
@@ -434,9 +488,10 @@ try {
         $Outcome = 'Installed'
     } else {
         $Verified = Get-VerifiedLauncher -Installed $Installed
-        if ($Installed -eq $Target) {
+        $Order = Compare-ToolVersion -Current $Installed -Requested $Target
+        if ($Order -eq 0) {
             $Outcome = 'Already installed'
-        } elseif ($Installed -gt $Target) {
+        } elseif ($Order -gt 0) {
             $Outcome = 'No downgrade. The installed version is newer'
         } elseif (!$Update) {
             $Outcome = 'Upgrade available. Repeat with -Update to upgrade'
@@ -469,12 +524,12 @@ try {
 }
 
 $originalPath = $env:PATH
-if (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $tools) {
+if ($Action -and ($env:PATH -split [IO.Path]::PathSeparator) -notcontains $tools) {
     $env:PATH += [IO.Path]::PathSeparator + $tools
 }
 $selected = Get-Command -Name pwsh -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1
-if (-not $selected) {
+if (!$selected -and $Action) {
     $env:PATH = $originalPath
     throw "Cannot resolve pwsh on PATH. Check PATHEXT and the launcher at '$shim'."
 }
@@ -482,4 +537,5 @@ if ($runtimeRoot) {
     $hint = "Verified with '$runtimeRoot' first on PATH and $override set to that directory."
     Write-Information "$hint Use those settings in a separate shell if the tool cannot find its runtime." -InformationAction Continue
 }
-"$Summary $Outcome. Verified PowerShell $Installed at '$shim'. PATH resolves pwsh to '$($selected.Source)'."
+$PathReport = if ($selected) { "PATH resolves pwsh to '$($selected.Source)'." } else { 'pwsh is not on PATH.' }
+"$Summary $Outcome. Verified PowerShell $Installed at '$shim'. $PathReport"
