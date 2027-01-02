@@ -354,8 +354,20 @@ function Get-VerifiedLauncher {
             if (!(Test-Path -LiteralPath $Folder -PathType Container)) { continue }
             foreach ($Tfm in Get-ChildItem -LiteralPath $Folder -Directory) {
                 if ($Tfm.Name -match '^net([0-9]+)\.0$') {
-                    $PrivateRoot = Join-Path $cliHome ".dotnet/powershell-sdk-$($Matches[1])-$architecture"
-                    if ($PrivateRoots -contains $PrivateRoot) { $runtimeRoot = $PrivateRoot }
+                    $Major = $Matches[1]
+                    $PrivateRoot = Join-Path $cliHome ".dotnet/powershell-sdk-$Major-$architecture"
+                    # A partial extraction must not override a working registered runtime.
+                    $Shared = Join-Path $PrivateRoot 'shared/Microsoft.NETCore.App'
+                    if ($PrivateRoots -notcontains $PrivateRoot -or
+                        !(Test-Path -LiteralPath (Join-Path $PrivateRoot 'dotnet.exe') -PathType Leaf) -or
+                        !(Test-Path -LiteralPath $Shared -PathType Container)) { continue }
+                    foreach ($Runtime in Get-ChildItem -LiteralPath $Shared -Directory) {
+                        if ($Runtime.Name -match "^$Major\.0\.[0-9]+$" -and
+                            (Test-Path -LiteralPath (Join-Path $Runtime.FullName 'coreclr.dll') -PathType Leaf)) {
+                            $runtimeRoot = $PrivateRoot
+                            break
+                        }
+                    }
                 }
             }
         }

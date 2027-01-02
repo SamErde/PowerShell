@@ -270,12 +270,41 @@ echo "$DOTNET_CLI_HOME/.dotnet/tools/.store/powershell/$release/powershell/$rele
             Should -Not -Invoke Invoke-WebRequest
         }
 
+        It 'preserves the working runtime when a private SDK has <Problem>' -ForEach @(
+            @{ Problem = 'no host'; Runtime = '8.0.1' }
+            @{ Problem = 'no runtime'; Runtime = $null }
+            @{ Problem = 'a different runtime'; Runtime = '9.0.1' }
+            @{ Problem = 'only a preview'; Runtime = '8.0.1-preview.1' }
+            @{ Problem = 'an empty runtime directory'; Runtime = '8.0.1' }
+        ) {
+            $Private = "$env:DOTNET_CLI_HOME/.dotnet/powershell-sdk-8-x64"
+            $Store = "$env:DOTNET_CLI_HOME/.dotnet/tools/.store/powershell/7.4.1"
+            $null = New-Item -ItemType Directory -Path "$Store/powershell/7.4.1/tools/net8.0"
+            if ($Problem -ne 'no host') { Write-NativeStub "$Private/dotnet.exe" 'exit 47' }
+            if ($Runtime) {
+                $Folder = "$Private/shared/Microsoft.NETCore.App/$Runtime"
+                $null = New-Item -ItemType Directory -Path $Folder
+                if ($Problem -ne 'an empty runtime directory') {
+                    $null = New-Item -ItemType File -Path "$Folder/coreclr.dll"
+                }
+            }
+            Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+            Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value '7.4.1'
+            Write-NativeStub $script:shim ('[ -z "$DOTNET_ROOT_X64" ] || exit 43' + "`n" + $LauncherBody)
+            & $script:scriptPath | Should -Match 'Upgrade available.*Verified PowerShell 7\.4\.1'
+            Get-Content $script:log | Should -Not -Match ' tool (install|update) '
+            Should -Not -Invoke Invoke-WebRequest
+        }
+
         It 'keeps the private <Release> tool when switching release lines' -ForEach @(
             @{ Release = '7.6.10'; Major = 10; Options = @{ Update = $false }; Outcome = 'Upgrade available' }
             @{ Release = '7.7.1'; Major = 11; Options = @{ LTS = $true; Update = $true }; Outcome = 'No downgrade' }
         ) {
             $Private = "$env:DOTNET_CLI_HOME/.dotnet/powershell-sdk-$Major-x64"
             $null = New-Item -ItemType Directory "$env:DOTNET_CLI_HOME/.dotnet/tools/.store/powershell/$Release/powershell/$Release/tools/net$Major.0"
+            $Runtime = "$Private/shared/Microsoft.NETCore.App/$Major.0.1"
+            $null = New-Item -ItemType Directory -Path $Runtime
+            $null = New-Item -ItemType File -Path "$Runtime/coreclr.dll"
             Write-NativeStub "$Private/dotnet.exe" $script:native.Replace('11.0.', "$Major.0.")
             Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value $Release
             Write-NativeStub $script:shim @'
