@@ -288,7 +288,8 @@ echo "$DOTNET_CLI_HOME/.dotnet/tools/.store/powershell/$release/powershell/$rele
                     $null = New-Item -ItemType File -Path "$Folder/coreclr.dll"
                 }
             }
-            Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+            # The working SDK can list the current tool but cannot install the target.
+            Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('11.0.', '8.0.')
             Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value '7.4.1'
             Write-NativeStub $script:shim ('[ -z "$DOTNET_ROOT_X64" ] || exit 43' + "`n" + $LauncherBody)
             & $script:scriptPath | Should -Match 'Upgrade available.*Verified PowerShell 7\.4\.1'
@@ -325,6 +326,8 @@ echo "$DOTNET_CLI_HOME/.dotnet/tools/.store/powershell/$release/tools"
 param($InstallDir, $Channel, $Architecture, [switch]$NoPath, $ZipPath)
 if ($Channel -ne '10.0') { throw 'Wrong LTS SDK channel' }
 Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dotnet.exe"
+$null = New-Item -ItemType Directory -Path "$InstallDir/shared/Microsoft.NETCore.App/$Channel.1"
+$null = New-Item -ItemType File -Path "$InstallDir/shared/Microsoft.NETCore.App/$Channel.1/coreclr.dll"
 '@
             }
             & $script:scriptPath -LTS | Should -Match 'Installed.*Verified PowerShell 7\.6\.10'
@@ -632,6 +635,8 @@ if (!$NoPath -or $Channel -ne '11.0' -or $Architecture -ne 'x64' -or (Split-Path
 }
 Set-Content -LiteralPath $ZipPath -Value 'archive'
 Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dotnet.exe"
+$null = New-Item -ItemType Directory -Path "$InstallDir/shared/Microsoft.NETCore.App/$Channel.1"
+$null = New-Item -ItemType File -Path "$InstallDir/shared/Microsoft.NETCore.App/$Channel.1/coreclr.dll"
 '@
         }
         if ($hostType -eq 'no host') { Set-StrictMode -Version 2.0 }

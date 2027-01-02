@@ -354,20 +354,8 @@ function Get-VerifiedLauncher {
             if (!(Test-Path -LiteralPath $Folder -PathType Container)) { continue }
             foreach ($Tfm in Get-ChildItem -LiteralPath $Folder -Directory) {
                 if ($Tfm.Name -match '^net([0-9]+)\.0$') {
-                    $Major = $Matches[1]
-                    $PrivateRoot = Join-Path $cliHome ".dotnet/powershell-sdk-$Major-$architecture"
-                    # A partial extraction must not override a working registered runtime.
-                    $Shared = Join-Path $PrivateRoot 'shared/Microsoft.NETCore.App'
-                    if ($PrivateRoots -notcontains $PrivateRoot -or
-                        !(Test-Path -LiteralPath (Join-Path $PrivateRoot 'dotnet.exe') -PathType Leaf) -or
-                        !(Test-Path -LiteralPath $Shared -PathType Container)) { continue }
-                    foreach ($Runtime in Get-ChildItem -LiteralPath $Shared -Directory) {
-                        if ($Runtime.Name -match "^$Major\.0\.[0-9]+$" -and
-                            (Test-Path -LiteralPath (Join-Path $Runtime.FullName 'coreclr.dll') -PathType Leaf)) {
-                            $runtimeRoot = $PrivateRoot
-                            break
-                        }
-                    }
+                    $PrivateRoot = Join-Path $cliHome ".dotnet/powershell-sdk-$($Matches[1])-$architecture"
+                    if ($PrivateRoots -contains $PrivateRoot) { $runtimeRoot = $PrivateRoot }
                 }
             }
         }
@@ -431,9 +419,21 @@ $hosts = @(Get-Command -Name dotnet.exe -CommandType Application -All -ErrorActi
 $PrivateRoots = @(
     $Parent = Join-Path $cliHome '.dotnet'
     if (Test-Path -LiteralPath $Parent -PathType Container) {
-        Get-ChildItem -LiteralPath $Parent -Directory -Filter "powershell-sdk-*-$architecture" |
-            Where-Object { $_.Name -match "^powershell-sdk-[0-9]+-$architecture$" } |
-            Select-Object -ExpandProperty FullName
+        # Skip incomplete extractions before probing hosts or overriding a working runtime.
+        foreach ($Root in Get-ChildItem -LiteralPath $Parent -Directory -Filter "powershell-sdk-*-$architecture") {
+            if ($Root.Name -notmatch "^powershell-sdk-([0-9]+)-$architecture$") { continue }
+            $Major = $Matches[1]
+            $Shared = Join-Path $Root.FullName 'shared/Microsoft.NETCore.App'
+            if (!(Test-Path -LiteralPath (Join-Path $Root.FullName 'dotnet.exe') -PathType Leaf) -or
+                !(Test-Path -LiteralPath $Shared -PathType Container)) { continue }
+            foreach ($Runtime in Get-ChildItem -LiteralPath $Shared -Directory) {
+                if ($Runtime.Name -match "^$Major\.0\.[0-9]+$" -and
+                    (Test-Path -LiteralPath (Join-Path $Runtime.FullName 'coreclr.dll') -PathType Leaf)) {
+                    $Root.FullName
+                    break
+                }
+            }
+        }
     }
 )
 $directories = @(
@@ -444,7 +444,6 @@ $directories = @(
     if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.dotnet' }
     if ($env:ProgramW6432) { Join-Path $env:ProgramW6432 'dotnet' }
     if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'dotnet' }
-    $sdkRoot
     $PrivateRoots
 )
 foreach ($directory in $directories) {
