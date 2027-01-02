@@ -23,8 +23,8 @@
 .PARAMETER Version
     Request an exact major.minor.patch version of the PowerShell package.
     An optional -preview.N or -rc.N suffix is allowed for a published pin.
-    An explicit pin can select an unlisted package. Only the PowerShell
-    package is queried, including for prereleases.
+    An explicit pin can select an unlisted version of the PowerShell tool.
+    Some versions also require a Windows architecture package.
 .PARAMETER Update
     Upgrade an older global tool to the selected version. A matching or newer tool
     is verified and kept. This switch never permits a downgrade.
