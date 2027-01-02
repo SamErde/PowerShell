@@ -45,22 +45,56 @@ Describe 'Install-PowerShellAsDotNetTool' -Skip:(-not $IsLinux -or [Runtime.Inte
 echo "$0 $*" >> "$DOTNET_CLI_HOME/log"
 case "$*" in
     --list-sdks) echo "11.0.101 [/sdk]";;
-    --list-runtimes) echo "Microsoft.NETCore.App 11.0.1 [/runtime]";;
+    --list-runtimes) echo "Microsoft.NETCore.App 11.0.1 [/runtime]"; echo "Microsoft.NETCore.App 10.0.1 [/runtime]";;
     --version) echo 11.0.101;;
     --info) echo "RID: win-x64";;
     "tool list --global")
         echo 'Package Id   Version   Commands'
         echo '-------------------------------'
-        if [ -f "$DOTNET_CLI_HOME/installed" ]; then echo "powershell   7.7.1   pwsh"; fi;;
-    "tool install --global PowerShell")
-        echo yes > "$DOTNET_CLI_HOME/installed"
+        if [ -f "$DOTNET_CLI_HOME/installed" ]; then echo "powershell   $(/bin/cat "$DOTNET_CLI_HOME/installed")   pwsh"; fi;;
+    "tool install --global PowerShell --version "*|"tool update --global PowerShell --version "*)
+        [ "$#" = 6 ] || exit 26
+        echo "$6" > "$DOTNET_CLI_HOME/installed"
         /bin/mkdir -p "$DOTNET_CLI_HOME/.dotnet/tools"
         /bin/cp "$DOTNET_CLI_HOME/launcher" "$DOTNET_CLI_HOME/.dotnet/tools/pwsh.cmd";;
     *) exit 17;;
 esac
 '@
-        Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" 'echo "PowerShell 7.7.1"'
+        Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" 'echo "PowerShell $(/bin/cat "$DOTNET_CLI_HOME/installed")"'
         Mock Invoke-WebRequest { throw 'Unexpected download' }
+        $MockReleases = @{ StableReleaseTag = 'v7.7.1'; LTSReleaseTag = @('v7.6.10', 'v7.4.1', 'v7.6.9') }
+        $MockPackages = @{ versions = @('7.6.10', '7.7.1', '7.4.1', '7.6.9', '7.8.0-preview.1') }
+        $MockLifecycle = @'
+| PowerShell 7.4 (LTS) | 16-Nov-2023 | 10-Nov-2098 | [.NET 8.0][15] |
+| PowerShell 7.6 (LTS) | 18-Mar-2026 | 14-Nov-2099 | [.NET 10.0][07] |
+'@
+        $MockFrameworks = @{ '7.7.1' = '11'; '7.6.10' = '10'; '7.6.9' = '10'; '7.4.1' = '8' }
+        Mock Invoke-RestMethod {
+            switch -Regex ($Uri) {
+                '^https://raw\.githubusercontent\.com/PowerShell/PowerShell/master/tools/metadata\.json$' { return $MockReleases }
+                '^https://raw\.githubusercontent\.com/MicrosoftDocs/PowerShell-Docs/live/reference/docs-conceptual/install/PowerShell-Support-Lifecycle\.md$' {
+                    return $MockLifecycle
+                }
+                '^https://api\.nuget\.org/v3-flatcontainer/powershell/index\.json$' { return $MockPackages }
+                '^https://api\.nuget\.org/v3/registration5-semver1/(powershell(?:\.win-x64)?)/([0-9.]+)\.json$' {
+                    return @{ listed = $true; catalogEntry = "https://api.nuget.org/v3/catalog0/data/2026.12.08.19.44.18/$($Matches[1]).$($Matches[2]).json" }
+                }
+                '^https://api\.nuget\.org/v3/catalog0/data/[0-9.]+/(powershell(?:\.win-x64)?)\.([0-9.]+)\.json$' {
+                    $Id, $Release = $Matches[1], $Matches[2]
+                    $Major = $MockFrameworks[$Release]
+                    $Folder = if ($Id -eq 'powershell.win-x64') { "net$Major.0/win-x64" }
+                    elseif ($Major -eq '11') { 'any/any' }
+                    else { "net$Major.0/any" }
+                    return @{
+                        id = $Id
+                        version = $Release
+                        listed = $true
+                        packageEntries = @(@{ fullName = "tools/$Folder/DotnetToolSettings.xml" })
+                    }
+                }
+                default { throw "Unexpected metadata request for $Uri" }
+            }
+        }
     }
 
     AfterEach {
@@ -75,6 +109,219 @@ esac
                 [Environment]::SetEnvironmentVariable($name, $saved[$name])
             }
         }
+    }
+
+    It '<Choice> with <Before> and Update=<Consent> yields <Outcome>' -ForEach @(
+        foreach ($Choice in 'Stable', 'LTS', 'Exact') {
+            $Target = @{ Stable = '7.7.1'; LTS = '7.6.10'; Exact = '7.6.9' }[$Choice]
+            foreach ($Consent in $false, $true) {
+                foreach ($Before in 'absent', $Target, '7.4.1', '7.8.0') {
+                    $Outcome = switch ($Before) {
+                        'absent' { 'Installed' }
+                        $Target { 'Already installed' }
+                        '7.4.1' { if ($Consent) { 'Updated' } else { 'Upgrade available' } }
+                        '7.8.0' { 'No downgrade' }
+                    }
+                    @{ Choice = $Choice; Target = $Target; Consent = $Consent; Before = $Before; Outcome = $Outcome }
+                }
+            }
+        }
+    ) {
+        $Options = switch ($Choice) {
+            'Stable' { @{ Stable = $true } }
+            'LTS' { @{ LTS = $true } }
+            'Exact' { @{ Version = $Target } }
+        }
+        if ($Consent) { $Options.Update = $true }
+        $Launcher = @'
+echo "$0 $*" >> "$DOTNET_CLI_HOME/log"
+echo "PowerShell $(/bin/cat "$DOTNET_CLI_HOME/installed")"
+'@
+        Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" $Launcher
+        if ($Before -ne 'absent') {
+            Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value $Before
+            Write-NativeStub $script:shim $Launcher
+        }
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        $Result = & $script:scriptPath @Options
+        $Result | Should -Match "$Choice.*$Target.*$Before.*$Outcome"
+        $Calls = Get-Content $script:log
+        $Writes = @($Calls -match ' tool (install|update) ')
+        $After = $Before
+        if ($Outcome -in 'Installed', 'Updated') {
+            $After = $Target
+            $Action = if ($Outcome -eq 'Installed') { 'install' } else { 'update' }
+            $Writes | Should -HaveCount 1
+            $Writes[0] | Should -BeExactly "$root/bin/dotnet.exe tool $Action --global PowerShell --version $Target"
+        } else {
+            $Writes | Should -HaveCount 0
+        }
+        @($Calls -match ' tool list --global$') | Should -HaveCount (1 + $Writes.Count)
+        $Checks = if ($Outcome -eq 'Updated') { 2 } else { 1 }
+        @($Calls -ceq "$script:shim --version") | Should -HaveCount $Checks
+        foreach ($Flag in '--list-sdks', '--list-runtimes', '--version', '--info') {
+            @($Calls -ceq "$root/bin/dotnet.exe $Flag") | Should -HaveCount 1
+        }
+        $Result | Should -BeLike "*Verified PowerShell $After at '$script:shim'.*"
+        if ($Outcome -eq 'Upgrade available') { $Result | Should -Match '-Update' }
+        Should -Not -Invoke Invoke-WebRequest
+    }
+
+    It 'uses a newly supported line when stable and LTS coincide' {
+        $MockLifecycle += "`n| PowerShell 7.10 (LTS) | 01-Jan-2026 | 01-Jan-2099 | [.NET 12.0][01] |"
+        $MockReleases.LTSReleaseTag = @('v7.10.9', 'v7.6.10', 'v7.10.10', 'v7.10.11-preview.1')
+        $MockReleases.StableReleaseTag = 'v7.10.10'
+        $MockPackages.versions += '7.10.10', '7.10.9', '7.10.11-preview.1'
+        $MockFrameworks['7.10.10'] = '12'
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('11.0.', '12.0.')
+        & $script:scriptPath -LTS | Should -Match 'LTS resolved to 7\.10\.10.*Installed'
+        & $script:scriptPath -Stable | Should -Match 'Stable resolved to 7\.10\.10.*Already installed'
+        @(Get-Content $script:log | Select-String ' tool (install|update) ') | Should -HaveCount 1
+    }
+
+    It 'stops before discovery for <Problem>' -ForEach @(
+        @{ Problem = 'missing tags'; Expected = '*LTSReleaseTag*' }
+        @{ Problem = 'malformed tag'; Expected = '*LTSReleaseTag*' }
+        @{ Problem = 'only previews'; Expected = '*LTSReleaseTag*' }
+        @{ Problem = 'expired LTS'; Expected = '*No supported LTS*' }
+        @{ Problem = 'future LTS'; Expected = '*No supported LTS*' }
+        @{ Problem = 'missing newest line'; Expected = '*LTSReleaseTag*7.6*' }
+        @{ Problem = 'missing lifecycle'; Expected = '*lifecycle*' }
+        @{ Problem = 'invalid dates'; Expected = '*lifecycle*' }
+        @{ Problem = 'invalid stable tag'; Expected = '*StableReleaseTag*' }
+        @{ Problem = 'unpublished patch'; Expected = '*unavailable*' }
+        @{ Problem = 'missing exact version'; Expected = '*7.6.8*unavailable*' }
+        @{ Problem = 'unknown framework'; Expected = '*framework*' }
+        @{ Problem = 'missing package index'; Expected = '*NuGet*' }
+        @{ Problem = 'malformed package index'; Expected = '*NuGet*' }
+        @{ Problem = 'invalid catalog identity'; Expected = '*catalog*' }
+        @{ Problem = 'unlisted package'; Expected = '*registration*' }
+        @{ Problem = 'failed metadata lookup'; Expected = '*offline*' }
+    ) {
+        $Options = @{ LTS = $true }
+        switch ($Problem) {
+            'missing tags' { $MockReleases.LTSReleaseTag = $null }
+            'malformed tag' { $MockReleases.LTSReleaseTag += 'v7.6.x' }
+            'only previews' { $MockReleases.LTSReleaseTag = @('v7.6.11-preview.2') }
+            'expired LTS' { $MockLifecycle = '| PowerShell 7.6 (LTS) | 01-Jan-2000 | 01-Jan-2001 | [.NET 10.0][07] |' }
+            'future LTS' { $MockLifecycle = $MockLifecycle.Replace('2023', '2097').Replace('2026', '2097') }
+            'missing newest line' { $MockReleases.LTSReleaseTag = @('v7.4.1') }
+            'missing lifecycle' { $MockLifecycle = '' }
+            'invalid dates' { $MockLifecycle = $MockLifecycle.Replace('Mar', 'Bad') }
+            'invalid stable tag' { $Options = @{}; $MockReleases.StableReleaseTag = 'v7.7.1-preview.1' }
+            'unpublished patch' { $MockReleases.LTSReleaseTag += 'v7.6.11' }
+            'missing exact version' { $Options = @{ Version = '7.6.8' } }
+            'unknown framework' { $MockFrameworks.Clear() }
+            'missing package index' { $MockPackages.Clear() }
+            'malformed package index' { $MockPackages.versions += '7.6.*' }
+            'invalid catalog identity' {
+                Mock Invoke-RestMethod { @{ id = 'Other'; version = '7.6.10'; listed = $true } } -ParameterFilter { $Uri -like '*/catalog0/*' }
+            }
+            'unlisted package' {
+                Mock Invoke-RestMethod { @{ listed = $false } } -ParameterFilter { $Uri -like '*/registration5-*' }
+            }
+            'failed metadata lookup' { Mock Invoke-RestMethod { throw 'offline' } }
+        }
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        { & $script:scriptPath @Options -Update } | Should -Throw $Expected
+        Test-Path $script:log | Should -BeFalse
+        Should -Not -Invoke Invoke-WebRequest
+    }
+
+    It 'rejects an unsafe update when <Problem>' -ForEach @(
+        @{ Problem = 'SDK is too old'; Expected = '*SDK*11.0*'; Writes = 0 }
+        @{ Problem = 'runtime is missing'; Expected = '*SDK*11.0*'; Writes = 0 }
+        @{ Problem = 'launcher is missing'; Expected = '*launcher is missing*'; Writes = 0 }
+        @{ Problem = 'launcher points elsewhere'; Expected = '*launcher link*'; Writes = 0 }
+        @{ Problem = 'previous version differs'; Expected = '*Expected PowerShell 7.6.9*'; Writes = 0 }
+        @{ Problem = 'upgrade fails'; Expected = '*7.6.9*update*exit code 32*'; Writes = 1 }
+        @{ Problem = 'upgrade writes then fails'; Expected = '*7.6.9*update*exit code 34*'; Writes = 1 }
+        @{ Problem = 'post-update package differs'; Expected = '*Expected package 7.7.1*7.7.0*'; Writes = 1 }
+        @{ Problem = 'post-update version differs'; Expected = '*Expected PowerShell 7.7.1*7.6.9*'; Writes = 1 }
+        @{ Problem = 'post-update launcher fails'; Expected = '*pwsh.cmd*exit code 44*'; Writes = 1 }
+    ) {
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value '7.6.9'
+        Write-NativeStub $script:shim 'echo "PowerShell 7.6.9"'
+        switch ($Problem) {
+            'SDK is too old' { $script:native = $script:native.Replace('11.0.101', '10.0.101') }
+            'runtime is missing' { $script:native = $script:native.Replace('11.0.1 [', '10.0.1 [') }
+            'launcher is missing' { Remove-Item -LiteralPath $script:shim }
+            'launcher points elsewhere' {
+                Remove-Item -LiteralPath $script:shim
+                $null = New-Item -ItemType SymbolicLink -Path $script:shim -Target "$env:DOTNET_CLI_HOME/launcher"
+            }
+            'previous version differs' { Write-NativeStub $script:shim 'echo "PowerShell 7.6.10"' }
+            'upgrade fails' { $script:native = $script:native.Replace('echo "$6"', 'exit 32') }
+            'upgrade writes then fails' { $script:native = $script:native.Replace('/bin/cp', 'exit 34; /bin/cp') }
+            'post-update package differs' { $script:native = $script:native.Replace('echo "$6"', 'echo 7.7.0') }
+            'post-update version differs' { Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" 'echo "PowerShell 7.6.9"' }
+            'post-update launcher fails' { Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" 'exit 44' }
+        }
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        { & $script:scriptPath -Update } | Should -Throw $Expected
+        @(Get-Content $script:log | Select-String ' tool (install|update) ') | Should -HaveCount $Writes
+        Should -Not -Invoke Invoke-WebRequest
+    }
+
+    It 'keeps the private <Release> tool when switching release lines' -ForEach @(
+        @{ Release = '7.6.10'; Major = 10; Options = @{ Update = $false }; Outcome = 'Upgrade available' }
+        @{ Release = '7.7.1'; Major = 11; Options = @{ LTS = $true; Update = $true }; Outcome = 'No downgrade' }
+    ) {
+        $Private = "$env:DOTNET_CLI_HOME/.dotnet/powershell-sdk-$Major-x64"
+        Write-NativeStub "$Private/dotnet.exe" $script:native.Replace('11.0.', "$Major.0.")
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value $Release
+        Write-NativeStub $script:shim @'
+[ -x "$DOTNET_ROOT_X64/dotnet.exe" ] || exit 43
+echo "PowerShell $(/bin/cat "$DOTNET_CLI_HOME/installed")"
+'@
+        & $script:scriptPath @Options | Should -Match "$Outcome.*Verified PowerShell $Release"
+        Get-Content $script:log | Should -Not -Match ' tool (install|update) '
+        Should -Not -Invoke Invoke-WebRequest
+    }
+
+    It 'uses the LTS framework for a private SDK then repeats without a download' {
+        Write-NativeStub "$env:DOTNET_CLI_HOME/host" $script:native.Replace('11.0.', '10.0.')
+        Mock Invoke-WebRequest {
+            Set-Content -LiteralPath $OutFile -Value @'
+param($InstallDir, $Channel, $Architecture, [switch]$NoPath, $ZipPath)
+if ($Channel -ne '10.0') { throw 'Wrong LTS SDK channel' }
+Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dotnet.exe"
+'@
+        }
+        & $script:scriptPath -LTS | Should -Match 'Installed.*Verified PowerShell 7\.6\.10'
+        & $script:scriptPath -LTS | Should -Match 'Already installed'
+        & $script:scriptPath -Stable | Should -Match 'Upgrade available'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly
+        @(Get-Content $script:log | Select-String ' tool (install|update) ') | Should -HaveCount 1
+    }
+
+    It 'rejects duplicate or invalid PowerShell rows before updating' -ForEach @(
+        @{ Rows = 'echo "powershell 7.7.0 pwsh"; echo "PowerShell 7.6.0 pwsh"' }
+        @{ Rows = 'echo "PowerShell 7.6.x pwsh"' }
+        @{ Rows = 'echo "powershell 7.6.0 unexpected"' }
+    ) {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace("echo 'Package Id   Version   Commands'", $Rows)
+        { & $script:scriptPath -Update } | Should -Throw '*global tool list*'
+        Get-Content $script:log | Should -Not -Match ' tool (install|update) '
+    }
+
+    It 'pins the default stable tool package before invoking the SDK' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        & $script:scriptPath | Should -Match 'Stable.*7\.7\.1.*Installed'
+        (Get-Content $script:log | Select-String 'tool install --global PowerShell --version 7\.7\.1$').Count | Should -Be 1
+    }
+
+    It 'rejects conflicting selectors and invalid versions before discovery' {
+        Write-NativeStub "$env:PATH/dotnet.exe" $script:native
+        { & $script:scriptPath -Stable -LTS } | Should -Throw
+        { & $script:scriptPath -LTS -Version 7.6.0 } | Should -Throw
+        { & $script:scriptPath -Stable -Version 7.6.0 } | Should -Throw
+        foreach ($Invalid in '', '7.6', 'v7.6.1', '7.6.*', '7.6.1.0', '7.06.1', '7.6.1 ', '7.6.1-preview.1', '7.6.2147483648') {
+            { & $script:scriptPath -Version $Invalid } | Should -Throw
+        }
+        Test-Path $script:log | Should -BeFalse
+        Should -Not -Invoke Invoke-WebRequest
+        Should -Not -Invoke Invoke-RestMethod
     }
 
     It 'keeps an existing tool with an older SDK, ignoring another pwsh on PATH' {
@@ -92,7 +339,7 @@ esac
         Write-NativeStub "$(Split-Path $script:shim)/pwsh" 'exit 9'
         Write-NativeStub $script:shim 'echo "PowerShell 7.4.1"'
         $result = & $script:scriptPath
-        $result | Should -Be "Verified PowerShell 7.4.1 at '$script:shim'. PATH resolves pwsh to '$root/bin/pwsh'."
+        $result | Should -BeLike "*Verified PowerShell 7.4.1 at '$script:shim'. PATH resolves pwsh to '$root/bin/pwsh'."
         Should -Not -Invoke Invoke-WebRequest
     }
 
@@ -100,7 +347,7 @@ esac
         $script:shim = [IO.Path]::ChangeExtension($script:shim, 'exe')
         $sdk = $script:native.Replace('7.7.1', '7.6.11').Replace('11.0.', '10.0.')
         Write-NativeStub "$env:DOTNET_INSTALL_DIR/dotnet.exe" $sdk
-        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value '7.6.11'
         Write-NativeStub $script:shim @'
 [ "$DOTNET_ROOT_X64" = "$DOTNET_INSTALL_DIR" ] && [ "${PATH%%:*}" = "$DOTNET_INSTALL_DIR" ] || exit 43
 echo "PowerShell 7.6.11"
@@ -116,7 +363,7 @@ echo "PowerShell 7.6.11"
 
     It 'preserves the generic runtime fallback for an existing launcher of another architecture' {
         Write-NativeStub "$env:PATH/dotnet.exe" $script:native
-        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value '7.7.1'
         $env:DOTNET_ROOT = "$env:DOTNET_CLI_HOME/other-runtime"
         Write-NativeStub $script:shim @'
 [ "$DOTNET_ROOT" = "$DOTNET_CLI_HOME/other-runtime" ] || exit 45
@@ -129,7 +376,7 @@ echo "PowerShell 7.7.1"
     It 'verifies a command shim and reports the other pwsh first on PATH' {
         Write-NativeStub "$env:PATH/dotnet.exe" $script:native
         $result = & $script:scriptPath
-        $result | Should -Be "Verified PowerShell 7.7.1 at '$script:shim'. PATH resolves pwsh to '$root/bin/pwsh'."
+        $result | Should -BeLike "*Verified PowerShell 7.7.1 at '$script:shim'. PATH resolves pwsh to '$root/bin/pwsh'."
     }
 
     It 'restores PATH if bare pwsh cannot be resolved after launcher verification' {
@@ -149,7 +396,7 @@ echo "PowerShell 7.7.1"
 
     It 'refuses ambiguous launchers for the same tool' {
         Write-NativeStub "$env:PATH/dotnet.exe" $script:native
-        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value '7.7.1'
         Write-NativeStub $script:shim 'exit 7'
         Write-NativeStub ([IO.Path]::ChangeExtension($script:shim, 'exe')) 'exit 8'
         { & $script:scriptPath } | Should -Throw '*both*pwsh.exe*pwsh.cmd*'
@@ -168,7 +415,7 @@ echo "PowerShell 7.7.1"
 
     It 'can list an existing tool with a different architecture SDK' {
         Write-NativeStub "$env:PATH/dotnet.exe" $script:native.Replace('win-x64', 'win-x86')
-        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value 'yes'
+        Set-Content -LiteralPath "$env:DOTNET_CLI_HOME/installed" -Value '7.7.1'
         Write-NativeStub $script:shim 'echo "PowerShell 7.7.1"'
         & $script:scriptPath | Should -Match '7\.7\.1'
         Get-Content $script:log | Should -Not -Match 'tool install'
@@ -180,7 +427,7 @@ echo "PowerShell 7.7.1"
         Write-NativeStub "$root/second/dotnet.exe" $script:native
         $env:PATH += ":$root/second"
         & $script:scriptPath | Should -Match '7\.7\.1'
-        (Get-Content $script:log | Select-String 'tool install --global PowerShell$').Count | Should -Be 1
+        (Get-Content $script:log | Select-String 'tool install --global PowerShell --version 7.7.1$').Count | Should -Be 1
         ($env:PATH -split ':')[-1] | Should -Be (Split-Path $script:shim)
         Should -Not -Invoke Invoke-WebRequest
     }
@@ -191,7 +438,7 @@ echo "PowerShell 7.7.1"
         @{ stage = '--version' }
         @{ stage = '--info' }
         @{ stage = 'tool list --global' }
-        @{ stage = 'tool install --global PowerShell' }
+        @{ stage = 'tool install --global PowerShell --version 7.7.1' }
     ) {
         Write-NativeStub "$env:PATH/dotnet.exe" (('[ "$*" = "{0}" ] && exit 31' -f $stage) + "`n" + $script:native)
         { & $script:scriptPath } | Should -Throw "*$stage*31*"
@@ -282,7 +529,7 @@ Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dot
         }
         1..2 | ForEach-Object { & $script:scriptPath | Should -Match '7\.7\.1' }
         Should -Invoke Invoke-WebRequest -Times 1 -Exactly
-        (Get-Content $script:log | Select-String 'tool install --global PowerShell$').Count | Should -Be 1
+        (Get-Content $script:log | Select-String 'tool install --global PowerShell --version 7.7.1$').Count | Should -Be 1
         $env:DOTNET_ROOT | Should -Be 'old'
         $env:DOTNET_ROOT_X64 | Should -Be 'override'
         $env:PATH | Should -Be "$root/bin:$(Split-Path $script:shim)"
@@ -296,8 +543,8 @@ Copy-Item -LiteralPath "$env:DOTNET_CLI_HOME/host" -Destination "$InstallDir/dot
         @{ problem = 'the version differs'; expected = '*Expected PowerShell 7.7.1*7.5.0*' }
     ) {
         switch ($problem) {
-            'the tool is absent' { $script:native = $script:native.Replace('echo "powershell   7.7.1   pwsh"', ':') }
-            'the list fails' { $script:native = $script:native.Replace('echo "powershell   7.7.1   pwsh"', 'exit 27') }
+            'the tool is absent' { $script:native = $script:native.Replace('echo "powershell   $(/bin/cat "$DOTNET_CLI_HOME/installed")   pwsh"', ':') }
+            'the list fails' { $script:native = $script:native.Replace('echo "powershell   $(/bin/cat "$DOTNET_CLI_HOME/installed")   pwsh"', 'exit 27') }
             'the shim is missing' { $script:native = $script:native.Replace('/bin/cp', 'echo') }
             'the shim fails' { Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" 'exit 37' }
             'the version differs' { Write-NativeStub "$env:DOTNET_CLI_HOME/launcher" 'echo "PowerShell 7.5.0"' }
